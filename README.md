@@ -107,17 +107,15 @@ agents/          LangGraph compliance loop + orchestrator
 graph/           Cosmos Gremlin loader (subset + --full)
 infra/           Terraform: modules/ + envs/dev (tier-switchable)
 dashboards/      Tableau workbook + extract exporter
-tests/           unit/ (26 pytest cases), load/ (marker isolation); integration/ scaffolded
+tests/           unit/ (31 pytest cases), load/ (marker isolation); integration/ scaffolded
 .github/workflows/  CI: test-gated image build/push
 ```
 
-**Testing scope, honestly:** the Rust engine has 11 unit/integration tests
-(PII masking, velocity window, dead-letter, throughput). The Python side has
-26 pytest unit tests covering the *pure, network-free* logic — hashing,
-row sanitisation, deterministic fallbacks, ring-injection invariants. The
-cloud-touching paths (Gremlin loads, Event Hubs, inference against live
-Cosmos) are exercised by the validation scripts and the load-test harness, not
-by mocked unit tests — so "26 tests" is real but targeted, not full coverage.
+The Rust suite covers PII masking, the velocity window, dead letters, and
+local throughput. The Python unit suite covers network-free behavior such as
+hashing, row sanitisation, deterministic fallbacks, and ring injection. Two
+mocked Terraform plans exercise the core and optional infrastructure. The live
+validation scripts cover Gremlin loads, Event Hubs, and inference against Cosmos.
 
 ## Status
 
@@ -131,10 +129,11 @@ polished one.
 **The live Azure deployment is torn down** as of 2026-07-12 (the credit grant
 expired). A final snapshot of what was running is in
 [`docs/architecture/final_resource_inventory.md`](docs/architecture/final_resource_inventory.md).
-Everything is redeployable from `infra/` with fresh credentials:
-`cd infra/envs/dev && terraform init && terraform apply` (set
-`subscription_id` and `alert_email` in a `terraform.tfvars`), then load the
-graph with `python graph/loader.py`.
+The [Azure redeployment guide](docs/AZURE_REDEPLOYMENT.md) covers the staged
+Terraform setup, local validation, live smoke test, and evidence for the
+résumé benchmarks. Terraform exports the new endpoints for Rust and Python.
+Enable Foundry after checking model quota and enable the optional ingestion
+app after pushing its image to the Terraform-managed registry.
 
 ## Known Limitations
 
@@ -175,7 +174,10 @@ Real dataset: [IEEE-CIS Fraud Detection](https://www.kaggle.com/c/ieee-fraud-det
 `ring_injector.py` builds an account universe from it (matching the PDD schema)
 and injects three labeled ring archetypes: circular chains, smurfing
 fan-in/fan-out, and shared-device clusters. Current run: **40,289 accounts**
-(315 ring members, 0.78%), **45 injected rings**. Full stats:
+(315 ring members, 0.78%), **45 injected rings**. The Standard Event Hubs
+benchmark replayed **590,540 real transactions and 320 injected transfers** at
+**15,151 events/sec with 12 TUs**. A later Cosmos bulk load stored **1,930,094
+edges** across **142,395 vertices**, including all 40,289 accounts. Full stats:
 [docs/architecture/chunk1_data_eda_summary.md](docs/architecture/chunk1_data_eda_summary.md).
 
 ## License

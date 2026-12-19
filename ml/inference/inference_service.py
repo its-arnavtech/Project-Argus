@@ -57,33 +57,16 @@ import torch
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "ml"))
 sys.path.insert(0, str(REPO_ROOT / "ml" / "training"))
+sys.path.insert(0, str(REPO_ROOT / "graph"))
 
 from model_def import InstitutionalFraudSAGE  # noqa: E402
 from features import build_features_and_graph  # noqa: E402
+from loader import PARTITION_KEY_VALUE, get_cosmos_token, make_client  # noqa: E402
 
 ARTIFACT_DIR = REPO_ROOT / "ml" / "artifacts"
 
-EVENTHUB_NAMESPACE = os.environ.get(
-    "ARGUS_EVENTHUB_NAMESPACE", "evhns-argus-dev-to614f.servicebus.windows.net"
-)
-EVENTHUB_NAME = os.environ.get("ARGUS_EVENTHUB_NAME", "transactions")
-
-COSMOS_ACCOUNT = "cosmos-argus-dev-to614f"
-DATABASE = "argus-graph"
-GRAPH = "argus-graph-container"
-PARTITION_KEY_VALUE = "argus"
-
 MAX_EVENTS = int(os.environ.get("ARGUS_MAX_EVENTS", "500"))
 IDLE_TIMEOUT_S = int(os.environ.get("ARGUS_IDLE_TIMEOUT", "45"))
-
-
-def get_cosmos_token() -> str:
-    """Entra ID token, scoped to the Cosmos data-plane audience -- requires
-    the same Gremlin RBAC role assignment graph/loader.py uses. No static
-    key, no ARGUS_COSMOS_KEY env var."""
-    from azure.identity import DefaultAzureCredential
-
-    return DefaultAzureCredential().get_token("https://cosmos.azure.com/.default").token
 
 
 # Post-Chunk-11 fix: Cosmos writes were the second-largest per-batch cost
@@ -93,21 +76,6 @@ def get_cosmos_token() -> str:
 # write concurrency bounded well under the shared 1000 RU/s pool's
 # throttling point at dev tier while cutting wall time ~8x.
 GREMLIN_POOL_SIZE = int(os.environ.get("ARGUS_GREMLIN_POOL_SIZE", "8"))
-
-
-def make_gremlin_client(token: str):
-    from gremlin_python.driver import client as gclient
-    from gremlin_python.driver import serializer
-
-    return gclient.Client(
-        url=f"wss://{COSMOS_ACCOUNT}.gremlin.cosmos.azure.com:443/",
-        traversal_source="g",
-        username=f"/dbs/{DATABASE}/colls/{GRAPH}",
-        password=token,
-        message_serializer=serializer.GraphSONSerializersV2d0(),
-        pool_size=GREMLIN_POOL_SIZE,
-        max_workers=GREMLIN_POOL_SIZE,
-    )
 
 
 class GraphState:
@@ -233,7 +201,7 @@ class InferenceService:
         self.model.eval()
 
         self.state = GraphState()
-        self.gclient = make_gremlin_client(get_cosmos_token())
+        self.gclient = make_client(get_cosmos_token(), pool_size=GREMLIN_POOL_SIZE)
         loaded = self.gclient.submit(
             "g.V().hasLabel('Account').values('acct_id')"
         ).all().result()
@@ -245,6 +213,7 @@ class InferenceService:
         self.batch_latencies: list[float] = []
         self.scored_total = 0
         self._receivers_ready = False
+        self._pending_partitions: set[str] = set()
         self.stop_event = threading.Event()
         self.last_event_time = time.time()
 
@@ -319,13 +288,15 @@ class InferenceService:
         )
 
     def on_event_batch(self, partition_context, events) -> None:
-        # First callback (even an empty one) proves the partition receivers
-        # are actually open -- "@latest" is pinned at receiver-open time, so
-        # anything sent before this marker would be silently skipped. Test
-        # harnesses wait for this line before producing.
+        if self.stop_event.is_set():
+            return
+        # @latest is pinned separately when each receiver opens. An empty
+        # callback also confirms that its partition is ready.
         if not self._receivers_ready:
-            self._receivers_ready = True
-            print("[INFERENCE] receivers open -- safe to start producing")
+            self._pending_partitions.discard(partition_context.partition_id)
+            if not self._pending_partitions:
+                self._receivers_ready = True
+                print("[INFERENCE] receivers open -- safe to start producing", flush=True)
         if not events:
             if time.time() - self.last_event_time > IDLE_TIMEOUT_S and self.events_seen > 0:
                 self.stop_event.set()
@@ -351,41 +322,55 @@ class InferenceService:
         from azure.eventhub import EventHubConsumerClient
         from azure.identity import DefaultAzureCredential
 
-        consumer = EventHubConsumerClient(
-            fully_qualified_namespace=EVENTHUB_NAMESPACE,
-            eventhub_name=EVENTHUB_NAME,
-            consumer_group="$Default",
-            credential=DefaultAzureCredential(),
-        )
-        print(f"[INFERENCE] consuming from {EVENTHUB_NAMESPACE}/{EVENTHUB_NAME} (new events only)...")
-        # Chunk 11: batch size is configurable (was hardcoded at 100). The
-        # forward pass cost is dominated by the graph's size (~9-12s,
-        # essentially constant regardless of how many events triggered it),
-        # so at real full-scale volume (590K+ events) a 100-event batch
-        # means ~5,900 forward passes -- ~16+ hours wall clock. A larger
-        # batch amortizes that fixed per-pass cost over far more events
-        # without changing the per-batch computation itself.
-        max_batch_size = int(os.environ.get("ARGUS_INFERENCE_BATCH_SIZE", "100"))
-        worker = threading.Thread(
-            target=consumer.receive_batch,
-            kwargs={
-                "on_event_batch": self.on_event_batch,
-                "max_batch_size": max_batch_size,
-                "max_wait_time": 5,
-                "starting_position": "@latest",
-            },
-            daemon=True,
-        )
-        self.last_event_time = time.time()
-        worker.start()
-        # main thread waits for stop signal or global idle timeout
-        while not self.stop_event.is_set():
-            time.sleep(1)
-            if time.time() - self.last_event_time > IDLE_TIMEOUT_S * 4 and self.events_seen == 0:
-                print("[INFERENCE] no events arrived at all -- stopping")
-                break
-        consumer.close()
-        self.gclient.close()
+        receive_error: Exception | None = None
+
+        def on_error(_partition_context, error):
+            nonlocal receive_error
+            receive_error = error
+            self.stop_event.set()
+
+        def receive(consumer):
+            try:
+                consumer.receive_batch(
+                    on_event_batch=self.on_event_batch,
+                    on_error=on_error,
+                    max_batch_size=int(os.environ.get("ARGUS_INFERENCE_BATCH_SIZE", "100")),
+                    max_wait_time=5,
+                    starting_position="@latest",
+                )
+            except Exception as error:
+                on_error(None, error)
+
+        try:
+            namespace = os.environ["ARGUS_EVENTHUB_NAMESPACE"]
+            hub_name = os.environ.get("ARGUS_EVENTHUB_NAME", "transactions")
+            consumer = EventHubConsumerClient(
+                fully_qualified_namespace=namespace,
+                eventhub_name=hub_name,
+                consumer_group="$Default",
+                credential=DefaultAzureCredential(),
+            )
+            worker = None
+            try:
+                self._pending_partitions = set(consumer.get_partition_ids())
+                print(f"[INFERENCE] consuming from {namespace}/{hub_name} (new events only)...")
+                self.last_event_time = time.time()
+                worker = threading.Thread(target=receive, args=(consumer,), daemon=True)
+                worker.start()
+                while not self.stop_event.wait(1):
+                    if not worker.is_alive():
+                        raise RuntimeError("Event Hubs receiver stopped before the replay finished")
+                    if self.events_seen == 0 and time.time() - self.last_event_time > IDLE_TIMEOUT_S * 4:
+                        raise TimeoutError("no Event Hubs events arrived before the replay deadline")
+            finally:
+                self.stop_event.set()
+                consumer.close()
+                if worker is not None:
+                    worker.join()
+            if receive_error is not None:
+                raise RuntimeError("Event Hubs receive or Cosmos score write failed") from receive_error
+        finally:
+            self.gclient.close()
 
         if self.latencies:
             lat = np.array(self.latencies)
@@ -402,7 +387,7 @@ class InferenceService:
 
 def validate() -> None:
     """Post-run sanity checks against Cosmos."""
-    c = make_gremlin_client(get_cosmos_token())
+    c = make_client(get_cosmos_token(), pool_size=GREMLIN_POOL_SIZE)
     try:
         scored = c.submit(
             "g.V().hasLabel('Account').has('gnn_risk_score').count()"

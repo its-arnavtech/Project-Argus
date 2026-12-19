@@ -86,7 +86,7 @@ def fetch_scored_accounts() -> pd.DataFrame:
         ).all().result()
     finally:
         c.close()
-    df = pd.DataFrame(rows)
+    df = pd.DataFrame(rows, columns=["acct_id", "gnn_risk_score", "sar_grounded"])
     print(f"[EXTRACT] Cosmos: {len(df)} scored accounts "
           f"({int((df['gnn_risk_score'] > FLAG_THRESHOLD).sum())} above {FLAG_THRESHOLD}, "
           f"{int(df['sar_grounded'].sum())} with grounded SARs)")

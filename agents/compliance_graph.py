@@ -27,45 +27,37 @@ detail is a real failure mode, not a cosmetic one.
 from __future__ import annotations
 
 import json
+import os
 import re
+import sys
 from pathlib import Path
 from typing import Any, TypedDict
 
 import pandas as pd
 from azure.identity import DefaultAzureCredential
 from gremlin_python.driver import client as gclient
-from gremlin_python.driver import serializer
 from langgraph.graph import END, StateGraph
 from openai import OpenAI
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SIM_DIR = REPO_ROOT / "data" / "simulated"
+sys.path.insert(0, str(REPO_ROOT / "graph"))
 
-COSMOS_ACCOUNT = "cosmos-argus-dev-to614f"
-DATABASE = "argus-graph"
-GRAPH = "argus-graph-container"
-PARTITION_KEY_VALUE = "argus"
+from loader import PARTITION_KEY_VALUE, get_cosmos_token, make_client  # noqa: E402
 
-FOUNDRY_OPENAI_V1 = "https://argus-dev-foundry-to614f.services.ai.azure.com/openai/v1/"
-LLM_DEPLOYMENT = "gpt-5-mini-argus"
+LLM_DEPLOYMENT = os.environ.get("ARGUS_LLM_DEPLOYMENT", "gpt-5-mini-argus")
 
 _credential = DefaultAzureCredential()
 
 
 def make_gremlin_client() -> gclient.Client:
-    token = _credential.get_token("https://cosmos.azure.com/.default").token
-    return gclient.Client(
-        url=f"wss://{COSMOS_ACCOUNT}.gremlin.cosmos.azure.com:443/",
-        traversal_source="g",
-        username=f"/dbs/{DATABASE}/colls/{GRAPH}",
-        password=token,
-        message_serializer=serializer.GraphSONSerializersV2d0(),
-    )
+    return make_client(get_cosmos_token())
 
 
 def make_llm_client() -> OpenAI:
+    endpoint = os.environ["ARGUS_LLM_OPENAI_ENDPOINT"].rstrip("/")
     token = _credential.get_token("https://cognitiveservices.azure.com/.default").token
-    return OpenAI(base_url=FOUNDRY_OPENAI_V1, api_key=token)
+    return OpenAI(base_url=f"{endpoint}/openai/v1/", api_key=token)
 
 
 class AgentState(TypedDict, total=False):

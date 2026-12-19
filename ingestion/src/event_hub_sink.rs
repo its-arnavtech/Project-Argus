@@ -25,7 +25,7 @@
 //! window, sent as one `EventDataBatch`, and each caller's `Result` resolves
 //! once its batch lands.
 
-use crate::{azure_credential, LatencyRecorder, Sink, SinkError};
+use crate::{azure_credential, LatencyRecorder, Sink, SinkError, MAX_PENDING_EVENTS};
 use async_trait::async_trait;
 use azure_core::time::Duration as AzureDuration;
 use azure_messaging_eventhubs::{EventDataBatchOptions, ProducerClient, RetryOptions};
@@ -46,6 +46,7 @@ const SEND_INITIAL_BACKOFF: StdDuration = StdDuration::from_millis(200);
 /// sustained high-rate traffic gets real amortization (hundreds of ~250-300
 /// byte events comfortably fit in one Standard-tier message envelope).
 const BATCH_WINDOW: StdDuration = StdDuration::from_millis(10);
+const MAX_BATCH_ITEMS: usize = 4096;
 
 /// Post-Chunk-11 fix: batches are now dispatched CONCURRENTLY (pipelined),
 /// bounded by this many in flight at once -- Chunk 11 measured that
@@ -72,7 +73,7 @@ struct BatchItem {
 }
 
 pub struct EventHubSink {
-    tx: mpsc::UnboundedSender<BatchItem>,
+    tx: mpsc::Sender<BatchItem>,
 }
 
 impl EventHubSink {
@@ -118,7 +119,7 @@ impl EventHubSink {
             .map_err(|e| SinkError(format!("failed to open Event Hubs producer: {e}")))?;
 
         let producer = Arc::new(producer);
-        let (tx, rx) = mpsc::unbounded_channel::<BatchItem>();
+        let (tx, rx) = mpsc::channel::<BatchItem>(MAX_PENDING_EVENTS);
         tokio::spawn(Self::batch_loop(producer, rx, batch_latency));
 
         Ok(Self { tx })
@@ -126,7 +127,7 @@ impl EventHubSink {
 
     async fn batch_loop(
         producer: Arc<ProducerClient>,
-        mut rx: mpsc::UnboundedReceiver<BatchItem>,
+        mut rx: mpsc::Receiver<BatchItem>,
         batch_latency: Option<Arc<LatencyRecorder>>,
     ) {
         let in_flight = Arc::new(Semaphore::new(MAX_IN_FLIGHT_BATCHES));
@@ -138,7 +139,7 @@ impl EventHubSink {
 
             let window = tokio::time::sleep(BATCH_WINDOW);
             tokio::pin!(window);
-            loop {
+            while items.len() < MAX_BATCH_ITEMS {
                 tokio::select! {
                     biased;
                     maybe_item = rx.recv() => {
@@ -199,7 +200,13 @@ impl EventHubSink {
                     Ok(true) => {
                         in_this_batch.push(items.next().unwrap());
                     }
-                    Ok(false) => break, // batch full; remainder starts a new one
+                    Ok(false) if !batch.is_empty() => break,
+                    Ok(false) => {
+                        let item = items.next().unwrap();
+                        let _ = item.reply.send(Err(SinkError(
+                            "event is too large for an empty Event Hubs batch".to_string(),
+                        )));
+                    }
                     Err(e) => {
                         let item = items.next().unwrap();
                         let _ = item
@@ -279,6 +286,7 @@ impl Sink for EventHubSink {
                 payload: payload.to_string(),
                 reply,
             })
+            .await
             .map_err(|_| SinkError("EventHubSink batch loop is no longer running".to_string()))?;
 
         reply_rx

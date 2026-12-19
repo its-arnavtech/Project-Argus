@@ -71,10 +71,6 @@ LOADER_CONCURRENCY = int(os.environ.get("ARGUS_LOADER_CONCURRENCY", "32"))
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SIM_DIR = REPO_ROOT / "data" / "simulated"
 
-COSMOS_ACCOUNT = "cosmos-argus-dev-to614f"
-DATABASE = "argus-graph"
-GRAPH = "argus-graph-container"
-GREMLIN_URL = f"wss://{COSMOS_ACCOUNT}.gremlin.cosmos.azure.com:443/"
 PARTITION_KEY_VALUE = "argus"  # single shared value -- see partition_key_strategy.md
 
 SEED = 42
@@ -109,10 +105,13 @@ def _token_needs_refresh(expires_on: int, now: float, margin_sec: float = TOKEN_
 
 
 def make_client(token: str, pool_size: int = 4) -> gclient.Client:
+    account = os.environ["ARGUS_COSMOS_ACCOUNT"]
+    database = os.environ.get("ARGUS_COSMOS_DATABASE", "argus-graph")
+    graph = os.environ.get("ARGUS_COSMOS_GRAPH", "argus-graph-container")
     return gclient.Client(
-        url=GREMLIN_URL,
+        url=f"wss://{account}.gremlin.cosmos.azure.com:443/",
         traversal_source="g",
-        username=f"/dbs/{DATABASE}/colls/{GRAPH}",
+        username=f"/dbs/{database}/colls/{graph}",
         password=token,
         message_serializer=serializer.GraphSONSerializersV2d0(),
         pool_size=pool_size,

@@ -100,7 +100,7 @@ variable "subscription_id" {
 
 variable "location" {
   type        = string
-  description = "Azure region for all resources. Locked to East US 2: Claude Opus 4.8 on Azure AI Foundry (needed in Chunk 8) is only Hosted-on-Azure in East US 2 / Sweden Central, and co-locating everything now avoids cross-region egress charges later."
+  description = "Azure region for the Argus resources. Verify availability and model quota there before enabling Foundry."
   default     = "eastus2"
 }
 
@@ -120,6 +120,39 @@ variable "budget_amount" {
 
 variable "budget_start_date" {
   type        = string
-  description = "ISO8601, must be the first of a month. Hardcoded rather than derived from timestamp() so terraform plan doesn't show perpetual drift on every run."
-  default     = "2026-07-01T00:00:00Z"
+  description = "ISO 8601 UTC start date for the budget. Set the first day of the current month for a new deployment and retain it on later applies."
+
+  validation {
+    condition     = can(regex("^[0-9]{4}-(0[1-9]|1[0-2])-01T00:00:00Z$", var.budget_start_date))
+    error_message = "budget_start_date must use YYYY-MM-01T00:00:00Z."
+  }
+}
+
+variable "ingestion_image_tag" {
+  type        = string
+  default     = null
+  description = "Tag already pushed to the Argus ACR argus-ingestion repository. Set after the initial infrastructure apply to deploy the optional Container App."
+
+  validation {
+    condition     = var.ingestion_image_tag == null ? true : can(regex("^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$", var.ingestion_image_tag))
+    error_message = "ingestion_image_tag must be null or a valid OCI image tag."
+  }
+}
+
+variable "enable_foundry" {
+  type        = bool
+  default     = false
+  description = "Provision the Foundry account, project and GPT-5-mini deployment for LangGraph SAR drafting. Requires model quota."
+}
+
+variable "foundry_capacity" {
+  type        = number
+  default     = 50
+  description = "GPT-5-mini GlobalStandard capacity in thousands of tokens per minute. Set within the available quota."
+}
+
+variable "cosmos_free_tier_enabled" {
+  type        = bool
+  default     = null
+  description = "Override the tier default at first deploy if the subscription's Cosmos free-tier slot is already used. Changing this on an existing account forces replacement."
 }

@@ -1,5 +1,15 @@
-tier          = "dev"
-location      = "eastus2"
-alert_email   = "you@example.com"
-budget_amount = 75
+tier            = "dev"
+location        = "eastus2"
+alert_email     = "you@example.com"
+budget_amount   = 75
 subscription_id = "00000000-0000-0000-0000-000000000000"
+
+# Replace with the first day of the current UTC month before the first plan.
+budget_start_date = "YYYY-MM-01T00:00:00Z"
+
+# Enable LangGraph's Azure model after checking regional model quota.
+# enable_foundry   = true
+# foundry_capacity = 50
+
+# Set after seeding Key Vault and pushing this tag to the Terraform-created ACR.
+# ingestion_image_tag = "argus-v1"

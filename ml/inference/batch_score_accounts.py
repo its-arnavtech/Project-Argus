@@ -58,7 +58,6 @@ from features import build_features_and_graph  # noqa: E402
 import loader  # noqa: E402  (graph/loader.py — reused sync Gremlin client)
 
 ARTIFACT_DIR = REPO_ROOT / "ml" / "artifacts"
-PARTITION_KEY_VALUE = "argus"
 
 
 def score_all_accounts() -> tuple[list[str], np.ndarray, np.ndarray]:
@@ -96,7 +95,7 @@ def write_scores(client, acct_ids, prob1, indices) -> int:
             client,
             "g.V(a).has('partitionKey',pk)"
             ".property('gnn_risk_score',s).property('gnn_scored_at',ts)",
-            {"a": aid, "pk": PARTITION_KEY_VALUE, "s": float(prob1[i]), "ts": ts},
+            {"a": aid, "pk": loader.PARTITION_KEY_VALUE, "s": float(prob1[i]), "ts": ts},
         )
         n += 1
     return n

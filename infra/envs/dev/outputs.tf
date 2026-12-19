@@ -14,6 +14,10 @@ output "eventhub_name" {
   value = module.event_hubs.event_hub_name
 }
 
+output "eventhub_namespace_hostname" {
+  value = module.event_hubs.namespace_hostname
+}
+
 output "cosmos_account_name" {
   value = module.cosmos_db.account_name
 }
@@ -51,13 +55,28 @@ output "budget_name" {
 }
 
 output "foundry_account_name" {
-  value = module.foundry_llm.account_name
+  value = one(module.foundry_llm[*].account_name)
 }
 
 output "llm_openai_endpoint" {
-  value = module.foundry_llm.openai_endpoint
+  value = one(module.foundry_llm[*].openai_endpoint)
 }
 
 output "llm_deployment_name" {
-  value = module.foundry_llm.deployment_name
+  value = one(module.foundry_llm[*].deployment_name)
+}
+
+output "runtime_environment" {
+  description = "Non-secret environment values for the local Argus entry points."
+  value = merge({
+    ARGUS_EVENTHUB_NAMESPACE = module.event_hubs.namespace_hostname
+    ARGUS_EVENTHUB_NAME      = module.event_hubs.event_hub_name
+    ARGUS_COSMOS_ACCOUNT     = module.cosmos_db.account_name
+    ARGUS_COSMOS_DATABASE    = module.cosmos_db.database_name
+    ARGUS_COSMOS_GRAPH       = module.cosmos_db.graph_name
+    ARGUS_KEY_VAULT_URL      = module.key_vault.key_vault_uri
+    }, var.enable_foundry ? {
+    ARGUS_LLM_OPENAI_ENDPOINT = module.foundry_llm[0].openai_endpoint
+    ARGUS_LLM_DEPLOYMENT      = module.foundry_llm[0].deployment_name
+  } : {})
 }
