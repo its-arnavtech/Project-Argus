@@ -33,25 +33,24 @@ resource "azurerm_storage_container" "keda_checkpoints" {
 
 # --- The ingestion Container App --------------------------------------------
 resource "azurerm_container_app" "ingestion" {
+  count = var.ingestion_image_tag == null ? 0 : 1
+
   name                         = "argus-ingestion"
   container_app_environment_id = module.container_apps.environment_id
   resource_group_name          = azurerm_resource_group.this.name
   revision_mode                = "Single"
 
   identity {
-    type = "SystemAssigned"
+    type         = "SystemAssigned, UserAssigned"
+    identity_ids = [azurerm_user_assigned_identity.registry_pull.id]
   }
 
-  # Chunk 10 addendum: pulled from ACR via the app's own system identity
-  # (AcrPull, granted in container_registry.tf) -- no admin credentials,
-  # no public image. NOTE: app_acr_pull's principal_id references this
-  # resource's own identity, so a depends_on in the other direction would
-  # be a graph cycle -- ordering for the first-time bootstrap is handled
-  # via a targeted apply (role assignment first), not an HCL dependency.
   registry {
     server   = azurerm_container_registry.this.login_server
-    identity = "System"
+    identity = azurerm_user_assigned_identity.registry_pull.id
   }
+
+  depends_on = [azurerm_role_assignment.app_acr_pull]
 
   template {
     min_replicas = 0
@@ -59,7 +58,7 @@ resource "azurerm_container_app" "ingestion" {
 
     container {
       name   = "ingestion"
-      image  = "${azurerm_container_registry.this.login_server}/argus-ingestion:chunk10"
+      image  = "${azurerm_container_registry.this.login_server}/argus-ingestion:${var.ingestion_image_tag}"
       cpu    = 0.25
       memory = "0.5Gi"
 
@@ -73,7 +72,7 @@ resource "azurerm_container_app" "ingestion" {
       }
       env {
         name  = "ARGUS_EVENTHUB_NAMESPACE"
-        value = "${module.event_hubs.namespace_name}.servicebus.windows.net"
+        value = module.event_hubs.namespace_hostname
       }
       env {
         name  = "ARGUS_EVENTHUB_NAME"
@@ -121,30 +120,38 @@ resource "azurerm_container_app" "ingestion" {
 
 # --- Managed-identity role assignments (the production auth path) -----------
 resource "azurerm_role_assignment" "app_eventhub_sender" {
-  scope                = module.event_hubs.namespace_id
-  role_definition_name = "Azure Event Hubs Data Sender"
-  principal_id         = azurerm_container_app.ingestion.identity[0].principal_id
+  count                            = length(azurerm_container_app.ingestion)
+  scope                            = module.event_hubs.namespace_id
+  role_definition_name             = "Azure Event Hubs Data Sender"
+  principal_id                     = azurerm_container_app.ingestion[count.index].identity[0].principal_id
+  skip_service_principal_aad_check = true
 }
 
 # The KEDA scaler executes under the app's identity and needs Listen claims
 # to read partition/lag info (same Send/Listen split Chunk 4 hit).
 resource "azurerm_role_assignment" "app_eventhub_receiver" {
-  scope                = module.event_hubs.namespace_id
-  role_definition_name = "Azure Event Hubs Data Receiver"
-  principal_id         = azurerm_container_app.ingestion.identity[0].principal_id
+  count                            = length(azurerm_container_app.ingestion)
+  scope                            = module.event_hubs.namespace_id
+  role_definition_name             = "Azure Event Hubs Data Receiver"
+  principal_id                     = azurerm_container_app.ingestion[count.index].identity[0].principal_id
+  skip_service_principal_aad_check = true
 }
 
 resource "azurerm_role_assignment" "app_kv_secrets_user" {
-  scope                = module.key_vault.key_vault_id
-  role_definition_name = "Key Vault Secrets User"
-  principal_id         = azurerm_container_app.ingestion.identity[0].principal_id
+  count                            = length(azurerm_container_app.ingestion)
+  scope                            = module.key_vault.key_vault_id
+  role_definition_name             = "Key Vault Secrets User"
+  principal_id                     = azurerm_container_app.ingestion[count.index].identity[0].principal_id
+  skip_service_principal_aad_check = true
 }
 
 # KEDA reads checkpoint blobs (read-only is sufficient; it never writes).
 resource "azurerm_role_assignment" "app_storage_blob_reader" {
-  scope                = azurerm_storage_account.keda_checkpoints.id
-  role_definition_name = "Storage Blob Data Reader"
-  principal_id         = azurerm_container_app.ingestion.identity[0].principal_id
+  count                            = length(azurerm_container_app.ingestion)
+  scope                            = azurerm_storage_account.keda_checkpoints.id
+  role_definition_name             = "Storage Blob Data Reader"
+  principal_id                     = azurerm_container_app.ingestion[count.index].identity[0].principal_id
+  skip_service_principal_aad_check = true
 }
 
 # --- Cosmos Gremlin RBAC via azapi (no native azurerm resource yet) ---------
@@ -157,15 +164,14 @@ resource "azurerm_role_assignment" "app_storage_blob_reader" {
 #     Hubs); this grant is anticipatory per the Chunk 10 instruction and is
 #     flagged as such in context.md rather than silently over-provisioned.
 locals {
-  cosmos_account_id                = "/subscriptions/${var.subscription_id}/resourceGroups/${azurerm_resource_group.this.name}/providers/Microsoft.DocumentDB/databaseAccounts/${module.cosmos_db.account_name}"
-  gremlin_data_contributor_role_id = "${local.cosmos_account_id}/gremlinRoleDefinitions/00000000-0000-0000-0000-000000000004"
-  gremlin_scope                    = "${local.cosmos_account_id}/dbs/argus-graph/colls/argus-graph-container"
+  gremlin_data_contributor_role_id = "${module.cosmos_db.account_id}/gremlinRoleDefinitions/00000000-0000-0000-0000-000000000004"
+  gremlin_scope                    = "${module.cosmos_db.account_id}/dbs/${module.cosmos_db.database_name}/colls/${module.cosmos_db.graph_name}"
 }
 
 resource "azapi_resource" "dev_gremlin_data_contributor" {
   type      = "Microsoft.DocumentDB/databaseAccounts/gremlinRoleAssignments@2025-05-01-preview"
   name      = "fea56381-280f-4482-8619-1eb6e0933ed1"
-  parent_id = local.cosmos_account_id
+  parent_id = module.cosmos_db.account_id
 
   body = {
     properties = {
@@ -177,13 +183,14 @@ resource "azapi_resource" "dev_gremlin_data_contributor" {
 }
 
 resource "azapi_resource" "app_gremlin_data_contributor" {
+  count     = length(azurerm_container_app.ingestion)
   type      = "Microsoft.DocumentDB/databaseAccounts/gremlinRoleAssignments@2025-05-01-preview"
   name      = "b7c2e4a1-4f3d-4b8e-9c6a-2d5f8e1a9b30"
-  parent_id = local.cosmos_account_id
+  parent_id = module.cosmos_db.account_id
 
   body = {
     properties = {
-      principalId      = azurerm_container_app.ingestion.identity[0].principal_id
+      principalId      = azurerm_container_app.ingestion[count.index].identity[0].principal_id
       roleDefinitionId = local.gremlin_data_contributor_role_id
       scope            = local.gremlin_scope
     }
@@ -191,9 +198,39 @@ resource "azapi_resource" "app_gremlin_data_contributor" {
 }
 
 output "ingestion_app_name" {
-  value = azurerm_container_app.ingestion.name
+  value = one(azurerm_container_app.ingestion[*].name)
 }
 
 output "ingestion_app_principal_id" {
-  value = azurerm_container_app.ingestion.identity[0].principal_id
+  value = one(azurerm_container_app.ingestion[*].identity[0].principal_id)
+}
+
+moved {
+  from = azurerm_container_app.ingestion
+  to   = azurerm_container_app.ingestion[0]
+}
+
+moved {
+  from = azurerm_role_assignment.app_eventhub_sender
+  to   = azurerm_role_assignment.app_eventhub_sender[0]
+}
+
+moved {
+  from = azurerm_role_assignment.app_eventhub_receiver
+  to   = azurerm_role_assignment.app_eventhub_receiver[0]
+}
+
+moved {
+  from = azurerm_role_assignment.app_kv_secrets_user
+  to   = azurerm_role_assignment.app_kv_secrets_user[0]
+}
+
+moved {
+  from = azurerm_role_assignment.app_storage_blob_reader
+  to   = azurerm_role_assignment.app_storage_blob_reader[0]
+}
+
+moved {
+  from = azapi_resource.app_gremlin_data_contributor
+  to   = azapi_resource.app_gremlin_data_contributor[0]
 }

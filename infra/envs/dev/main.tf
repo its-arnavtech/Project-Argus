@@ -70,7 +70,7 @@ module "cosmos_db" {
   resource_group_name = azurerm_resource_group.this.name
   location            = azurerm_resource_group.this.location
 
-  free_tier_enabled = local.cfg.cosmos_free_tier
+  free_tier_enabled = coalesce(var.cosmos_free_tier_enabled, local.cfg.cosmos_free_tier)
   throughput        = coalesce(var.benchmark_cosmos_throughput, local.cfg.cosmos_throughput)
 
   tags = local.common_tags
@@ -89,7 +89,7 @@ module "container_apps" {
 module "key_vault" {
   source = "../../modules/key_vault"
 
-  name_prefix         = "kv-argus-${var.tier}"
+  name_prefix         = var.tier == "enterprise" ? "kv-argus-ent" : "kv-argus-dev"
   name_suffix         = random_string.suffix.result
   resource_group_name = azurerm_resource_group.this.name
   location            = azurerm_resource_group.this.location
@@ -125,6 +125,7 @@ resource "azurerm_role_assignment" "dev_eventhub_sender" {
 # 0-TPM quota on all Claude models; gpt-5-mini fallback user-approved.
 # See modules/foundry_llm/main.tf for the full history.
 module "foundry_llm" {
+  count  = var.enable_foundry ? 1 : 0
   source = "../../modules/foundry_llm"
 
   account_name      = "argus-${var.tier}-foundry-${random_string.suffix.result}"
@@ -133,6 +134,7 @@ module "foundry_llm" {
   resource_group_id = azurerm_resource_group.this.id
   location          = azurerm_resource_group.this.location
   principal_id      = data.azurerm_client_config.current.object_id
+  capacity          = var.foundry_capacity
 
   tags = local.common_tags
 }
@@ -142,6 +144,11 @@ module "foundry_llm" {
 moved {
   from = module.foundry_claude
   to   = module.foundry_llm
+}
+
+moved {
+  from = module.foundry_llm
+  to   = module.foundry_llm[0]
 }
 
 # Chunk 4 validation needs to read events back to confirm delivery (not just

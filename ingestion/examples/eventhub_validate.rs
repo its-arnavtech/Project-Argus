@@ -14,8 +14,8 @@ use azure_messaging_eventhubs::{
     ConsumerClient, OpenReceiverOptions, ProducerClient, StartLocation, StartPosition,
 };
 use futures::stream::StreamExt;
-use ingestion::{fetch_pii_salt, EventHubSink, IngestionEngine};
-use std::collections::HashMap;
+use ingestion::{fetch_pii_salt, EventHubSink, IngestionEngine, MAX_PENDING_EVENTS};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -27,7 +27,7 @@ const DEFAULT_INPUT_JSONL: &str = concat!(
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let namespace_hostname = std::env::var("ARGUS_EVENTHUB_NAMESPACE")
-        .unwrap_or_else(|_| "evhns-argus-dev-to614f.servicebus.windows.net".to_string());
+        .map_err(|e| format!("set ARGUS_EVENTHUB_NAMESPACE to the Event Hubs hostname: {e}"))?;
     let eventhub_name =
         std::env::var("ARGUS_EVENTHUB_NAME").unwrap_or_else(|_| "transactions".to_string());
     let limit: usize = std::env::var("ARGUS_EVENT_LIMIT")
@@ -65,9 +65,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let sink = Arc::new(EventHubSink::new(&namespace_hostname, &eventhub_name).await?);
     let engine = Arc::new(IngestionEngine::new(sink, salt));
 
-    let file = tokio::fs::File::open(DEFAULT_INPUT_JSONL).await?;
+    let input =
+        std::env::var("ARGUS_INPUT_JSONL").unwrap_or_else(|_| DEFAULT_INPUT_JSONL.to_string());
+    let file = tokio::fs::File::open(input).await?;
     let mut lines = BufReader::new(file).lines();
-    let mut handles = Vec::new();
+    let mut handles = VecDeque::new();
     let mut sent = 0usize;
     while sent < limit {
         let Some(line) = lines.next_line().await? else {
@@ -76,14 +78,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if line.trim().is_empty() {
             continue;
         }
-        match engine.process_stream_event(line.as_bytes()).await {
-            Ok(handle) => handles.push(handle),
-            Err(e) => eprintln!("[VALIDATE] enrich error: {e}"),
+        handles.push_back(engine.process_stream_event(line.as_bytes()).await?);
+        if handles.len() == MAX_PENDING_EVENTS {
+            handles
+                .pop_front()
+                .expect("pending event queue is full")
+                .await??;
         }
         sent += 1;
     }
     for h in handles {
-        let _ = h.await;
+        h.await??;
     }
     println!("[VALIDATE] sent {sent} events");
 
@@ -149,9 +154,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     println!("[VALIDATE] TOTAL sent={sent} received={total_received}");
     if total_received < sent {
-        eprintln!(
-            "[VALIDATE] WARNING: received ({total_received}) < sent ({sent}) -- some events may still be in flight or were dropped."
-        );
+        return Err(format!("received {total_received} of {sent} sent events").into());
     }
     Ok(())
 }

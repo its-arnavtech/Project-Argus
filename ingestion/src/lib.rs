@@ -107,7 +107,7 @@ impl Sink for LocalFileSink {
 pub const PII_SALT_ENV_VAR: &str = "ARGUS_PII_SALT";
 pub const KEY_VAULT_URL_ENV_VAR: &str = "ARGUS_KEY_VAULT_URL";
 pub const PII_SALT_SECRET_NAME: &str = "argus-pii-salt";
-const DEFAULT_KEY_VAULT_URL: &str = "https://kv-argus-dev-to614f.vault.azure.net/";
+pub const MAX_PENDING_EVENTS: usize = 32_768;
 
 /// Entra credential chain shared by every Azure client in this crate:
 /// managed identity when running in Azure (Container Apps sets
@@ -147,8 +147,8 @@ pub async fn fetch_pii_salt() -> Result<String, Box<dyn std::error::Error + Send
             return Ok(v);
         }
     }
-    let vault_url =
-        std::env::var(KEY_VAULT_URL_ENV_VAR).unwrap_or_else(|_| DEFAULT_KEY_VAULT_URL.to_string());
+    let vault_url = std::env::var(KEY_VAULT_URL_ENV_VAR)
+        .map_err(|e| format!("set {KEY_VAULT_URL_ENV_VAR} to the deployed Key Vault URL: {e}"))?;
     let credential = azure_credential()?;
     let client = azure_security_keyvault_secrets::SecretClient::new(&vault_url, credential, None)?;
     let secret = client
@@ -381,12 +381,14 @@ impl IngestionEngine {
     /// enriched payload off to the sink via `tokio::spawn` so a slow sink
     /// never backpressures the caller. Returns the spawned task's
     /// `JoinHandle` -- callers that want fire-and-forget semantics can drop
-    /// it; callers that need to know dispatch completed (tests, a graceful
-    /// shutdown drain) can await it.
+    /// it. Await it to determine whether the sink acknowledged the event.
     pub async fn process_stream_event(
         &self,
         raw_data: &[u8],
-    ) -> Result<tokio::task::JoinHandle<()>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<
+        tokio::task::JoinHandle<Result<(), SinkError>>,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
         let tx: RawTransaction = serde_json::from_slice(raw_data)?;
 
         let device_hash = hash_device_id(&tx.device_id, &self.pii_salt);
@@ -423,12 +425,13 @@ impl IngestionEngine {
             if let Some(lat) = &latency {
                 lat.record(start.elapsed().as_micros() as u64).await;
             }
-            if let Err(e) = result {
+            if let Err(e) = &result {
                 eprintln!("[INGESTION ERROR] Failed to forward to sink: {e}");
                 if let Some(dl) = dead_letter {
                     dl.write(&payload, &e.to_string()).await;
                 }
             }
+            result
         });
 
         Ok(handle)
@@ -508,7 +511,7 @@ mod tests {
 
         let raw = br#"{"transaction_id":"TX-DL-1","source_account":"ACC-1","target_account":"ACC-2","amount":10.0,"asset_type":"USD","device_id":"DEV-1","ip_address":"10.0.0.1"}"#;
         let handle = engine.process_stream_event(raw).await.unwrap();
-        handle.await.unwrap();
+        assert!(handle.await.unwrap().is_err());
 
         let contents = std::fs::read_to_string(&dl_path).unwrap();
         let record: serde_json::Value =
@@ -569,7 +572,7 @@ mod tests {
         let raw = br#"{"transaction_id":"TX-000001","source_account":"ACC-8832","target_account":"ACC-1092","amount":48500.0,"asset_type":"USD","device_id":"MAC-A1B2C3","ip_address":"192.168.1.145"}"#;
 
         let handle = engine.process_stream_event(raw).await.unwrap();
-        handle.await.unwrap();
+        handle.await.unwrap().unwrap();
 
         let captured = sink.captured.lock().unwrap();
         assert_eq!(captured.len(), 1);
@@ -606,7 +609,7 @@ mod tests {
             handles.push(handle);
         }
         for h in handles {
-            h.await.unwrap();
+            h.await.unwrap().unwrap();
         }
         let elapsed = start.elapsed();
         let events_per_sec = n as f64 / elapsed.as_secs_f64();

@@ -17,8 +17,9 @@
 
 use ingestion::{
     fetch_pii_salt, DeadLetter, EventHubSink, IngestionEngine, LatencyRecorder, LocalFileSink,
-    Sink, StdoutSink,
+    Sink, StdoutSink, MAX_PENDING_EVENTS,
 };
+use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -47,8 +48,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Arc::new(LocalFileSink::new(&path).await?)
         }
         Ok("eventhub") => {
-            let namespace_hostname = std::env::var("ARGUS_EVENTHUB_NAMESPACE")
-                .unwrap_or_else(|_| "evhns-argus-dev-to614f.servicebus.windows.net".to_string());
+            let namespace_hostname = std::env::var("ARGUS_EVENTHUB_NAMESPACE").map_err(|e| {
+                format!("set ARGUS_EVENTHUB_NAMESPACE to the Event Hubs hostname: {e}")
+            })?;
             let eventhub_name =
                 std::env::var("ARGUS_EVENTHUB_NAME").unwrap_or_else(|_| "transactions".to_string());
             println!("[INITIALIZATION] Sink: EventHubSink -> {namespace_hostname}/{eventhub_name}");
@@ -126,8 +128,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         let pace_start = std::time::Instant::now();
 
-        let mut handles = Vec::new();
+        let mut handles = VecDeque::new();
         let mut count = 0usize;
+        let mut acknowledged = 0usize;
         while let Some(line) = lines.next_line().await? {
             if limit.is_some_and(|limit| count >= limit) {
                 break;
@@ -143,24 +146,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }
             }
             match engine.process_stream_event(line.as_bytes()).await {
-                Ok(handle) => handles.push(handle),
+                Ok(handle) => handles.push_back(handle),
                 Err(e) => eprintln!("[INGESTION ERROR] {e}"),
             }
             count += 1;
+            if handles.len() == MAX_PENDING_EVENTS {
+                let handle = handles.pop_front().expect("pending event queue is full");
+                acknowledged += usize::from(handle.await?.is_ok());
+            }
         }
 
         for handle in handles {
-            let _ = handle.await;
+            acknowledged += usize::from(handle.await?.is_ok());
         }
 
         let elapsed = run_start.elapsed().as_secs_f64();
         let events_per_sec = if elapsed > 0.0 {
-            count as f64 / elapsed
+            acknowledged as f64 / elapsed
         } else {
             0.0
         };
         println!(
-            "[DRAIN COMPLETE] Ingested {count} events in {elapsed:.3}s ({events_per_sec:.1} events/sec)."
+            "[DRAIN COMPLETE] Acknowledged {acknowledged}/{count} events in {elapsed:.3}s ({events_per_sec:.1} events/sec)."
         );
 
         if let Some(lat) = latency_recorder {
@@ -182,6 +189,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 stats.p95_micros as f64 / 1000.0,
                 stats.p99_micros as f64 / 1000.0
             );
+        }
+        if acknowledged < count && !service_mode {
+            return Err(format!("{} events failed ingestion", count - acknowledged).into());
         }
     }
 
